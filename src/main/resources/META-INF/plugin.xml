@@ -1,19 +1,33 @@
-<!-- Plugin Configuration File. Read more: https://plugins.jetbrains.com/docs/intellij/plugin-configuration-file.html -->
 <idea-plugin>
-    <id>org.jetbrains.plugins.template</id>
-    <name>IntelliJ Platform Plugin Template</name>
-    <vendor>JetBrains</vendor>
+    <id>dev.shalini.codeghost</id>
+    <name>CodeGhost Autocomplete</name>
+    <vendor url="https://github.com/Shalini-190">Shalini S K</vendor>
     <description><![CDATA[
-        <p><b>IntelliJ Platform Plugin Template</b> is a repository that provides a pure template to make it easier to create a new plugin project.</p>
-        <p>The main goal of this template is to speed up the setup phase of plugin development for both new and experienced developers by preconfiguring the project scaffold and CI, linking to the proper documentation pages, and keeping everything organized.</p>
+        <p><b>CodeGhost</b> is a fast, context-aware inline code autocomplete plugin for JetBrains IDEs.</p>
+        <ul>
+            <li>Native inline ghost-text suggestions powered by IntelliJ's debounced <code>InlineCompletionProvider</code>.</li>
+            <li>Speculative prefix-continuation LRU cache (&lt;1ms hits while typing ahead).</li>
+            <li>Cross-file symbol-overlap ranking across open editor tabs for grounded Fill-in-the-Middle (FIM) context.</li>
+            <li>Pluggable OpenAI-compatible, Ollama FIM, or local Python AST-context proxy endpoints with PasswordSafe key storage.</li>
+        </ul>
     ]]></description>
 
     <depends>com.intellij.modules.platform</depends>
 
-    <resource-bundle>messages.MyBundle</resource-bundle>
+    <resource-bundle>messages.CodeGhostBundle</resource-bundle>
 
     <extensions defaultExtensionNs="com.intellij">
-        <toolWindow factoryClass="org.jetbrains.plugins.template.toolWindow.MyToolWindowFactory" id="MyToolWindow"/>
-        <postStartupActivity implementation="org.jetbrains.plugins.template.startup.MyProjectActivity" />
+        <applicationService serviceImplementation="dev.shalini.codeghost.settings.CodeGhostSettings"/>
+        <applicationConfigurable
+            parentId="tools"
+            instance="dev.shalini.codeghost.settings.CodeGhostConfigurable"
+            id="dev.shalini.codeghost.settings"
+            displayName="CodeGhost Autocomplete"/>
+        <inline.completion.provider
+            implementation="dev.shalini.codeghost.completion.CodeGhostInlineCompletionProvider"/>
+        <toolWindow
+            factoryClass="dev.shalini.codeghost.ui.CodeGhostToolWindowFactory"
+            id="CodeGhost"
+            anchor="right"/>
     </extensions>
 </idea-plugin>
