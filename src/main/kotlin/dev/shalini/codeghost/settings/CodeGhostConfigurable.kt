@@ -8,6 +8,7 @@ import com.intellij.ui.dsl.builder.bindItem
 import com.intellij.ui.dsl.builder.bindSelected
 import com.intellij.ui.dsl.builder.bindText
 import com.intellij.ui.dsl.builder.panel
+import dev.shalini.codeghost.cache.CompletionCache
 import javax.swing.JPasswordField
 
 class CodeGhostConfigurable : BoundConfigurable("CodeGhost Autocomplete") {
@@ -26,25 +27,22 @@ class CodeGhostConfigurable : BoundConfigurable("CodeGhost Autocomplete") {
                         .bindSelected(state::enabled)
                 }
                 row("Provider Mode:") {
-                    comboBox(
-                        listOf(
-                            CodeGhostSettings.PROVIDER_OPENAI_COMPATIBLE,
-                            CodeGhostSettings.PROVIDER_PYTHON_PROXY,
-                            CodeGhostSettings.PROVIDER_OLLAMA_FIM
-                        )
-                    ).bindItem(state::providerMode) { state.providerMode = it ?: CodeGhostSettings.PROVIDER_OPENAI_COMPATIBLE }
+                    comboBox(CodeGhostSettings.SUPPORTED_PROVIDERS)
+                        .bindItem(state::providerMode) {
+                            state.providerMode = it ?: CodeGhostSettings.PROVIDER_OPENAI_COMPATIBLE
+                        }
                 }
                 row("API Base URL:") {
                     textField()
                         .bindText(state::apiBaseUrl)
                         .align(AlignX.FILL)
-                        .comment("OpenAI-compatible base URL (e.g. https://api.groq.com/openai/v1 or http://localhost:11434)")
+                        .comment("e.g. https://api.groq.com/openai/v1, https://codestral.mistral.ai/v1, or http://localhost:11434")
                 }
                 row("Model Name:") {
                     textField()
                         .bindText(state::modelName)
                         .align(AlignX.FILL)
-                        .comment("e.g. llama-3.3-70b-versatile, qwen2.5-coder:7b, gpt-4o-mini")
+                        .comment("e.g. llama-3.3-70b-versatile, codestral-latest, qwen2.5-coder:7b")
                 }
                 row("Python Proxy URL:") {
                     textField()
@@ -61,19 +59,28 @@ class CodeGhostConfigurable : BoundConfigurable("CodeGhost Autocomplete") {
 
             group("Latency & Context Window") {
                 row("Debounce (ms):") {
-                    intTextField(range = 40..1500).bindIntText(state::debounceMs)
+                    intTextField(range = CodeGhostSettings.Bounds.MIN_DEBOUNCE_MS..CodeGhostSettings.Bounds.MAX_DEBOUNCE_MS)
+                        .bindIntText(state::debounceMs)
                 }
                 row("Max Output Tokens:") {
-                    intTextField(range = 16..512).bindIntText(state::maxTokens)
+                    intTextField(range = CodeGhostSettings.Bounds.MIN_TOKENS..CodeGhostSettings.Bounds.MAX_TOKENS)
+                        .bindIntText(state::maxTokens)
+                }
+                row("Request Timeout (s):") {
+                    intTextField(range = CodeGhostSettings.Bounds.MIN_TIMEOUT_SEC..CodeGhostSettings.Bounds.MAX_TIMEOUT_SEC)
+                        .bindIntText(state::requestTimeoutSeconds)
                 }
                 row("Max Prefix Chars:") {
-                    intTextField(range = 400..12000).bindIntText(state::maxPrefixChars)
+                    intTextField(range = CodeGhostSettings.Bounds.MIN_PREFIX_CHARS..CodeGhostSettings.Bounds.MAX_PREFIX_CHARS)
+                        .bindIntText(state::maxPrefixChars)
                 }
                 row("Max Suffix Chars:") {
-                    intTextField(range = 100..4000).bindIntText(state::maxSuffixChars)
+                    intTextField(range = CodeGhostSettings.Bounds.MIN_SUFFIX_CHARS..CodeGhostSettings.Bounds.MAX_SUFFIX_CHARS)
+                        .bindIntText(state::maxSuffixChars)
                 }
                 row("Cross-File Snippets:") {
-                    intTextField(range = 0..6).bindIntText(state::maxCrossFileSnippets)
+                    intTextField(range = 0..CodeGhostSettings.Bounds.MAX_CROSS_FILE_SNIPPETS)
+                        .bindIntText(state::maxCrossFileSnippets)
                 }
                 row {
                     checkBox("Single-line ghost suggestions only")
@@ -86,5 +93,6 @@ class CodeGhostConfigurable : BoundConfigurable("CodeGhost Autocomplete") {
     override fun apply() {
         super.apply()
         settings.setApiKey(String(apiKeyField.password))
+        CompletionCache.getInstance().clear()
     }
 }

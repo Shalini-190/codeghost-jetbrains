@@ -29,7 +29,8 @@ object ContextBuilder {
         "val", "var", "fun", "class", "object", "interface", "return", "import",
         "package", "from", "def", "self", "none", "true", "false", "null", "void",
         "public", "private", "protected", "static", "final", "const", "let", "async",
-        "await", "override", "string", "int", "boolean", "list", "map", "for", "while"
+        "await", "override", "string", "int", "boolean", "list", "map", "for", "while",
+        "else", "elif", "try", "catch", "throw", "new", "this", "super", "with"
     )
 
     fun build(
@@ -47,7 +48,7 @@ object ContextBuilder {
         val rawPrefix = documentText.substring(0, safeOffset)
         val rawSuffix = documentText.substring(safeOffset)
 
-        val boundedPrefix = preserveHeaderAndTail(rawPrefix, maxPrefixChars)
+        val boundedPrefix = preserveHeaderAndTail(rawPrefix, maxPrefixChars, languageId)
         val boundedSuffix = if (rawSuffix.length <= maxSuffixChars) {
             rawSuffix
         } else {
@@ -61,7 +62,7 @@ object ContextBuilder {
             .asSequence()
             .filter { it.path != filePath && it.content.isNotBlank() }
             .map { candidate ->
-                val candidateIds = extractIdentifiers(candidate.content.take(4000))
+                val candidateIds = extractIdentifiers(candidate.content.take(6000))
                 val overlap = jaccardScore(queryIdentifiers, candidateIds)
                 val recencyBonus = 1.0 / (candidate.recencyRank.coerceAtLeast(0) + 2.0)
                 val score = overlap * 0.75 + recencyBonus * 0.25
@@ -103,6 +104,13 @@ object ContextBuilder {
             .filter { it.lowercase() !in stopWords }
             .toSet()
 
+    internal fun commentEllipsis(languageId: String): String = when (languageId.lowercase()) {
+        "python", "ruby", "shell script", "bash", "yaml", "toml" -> "# ..."
+        "sql" -> "-- ..."
+        "html", "xml", "markdown" -> "<!-- ... -->"
+        else -> "// ..."
+    }
+
     private fun jaccardScore(a: Set<String>, b: Set<String>): Double {
         if (a.isEmpty() || b.isEmpty()) return 0.0
         val intersection = a.count { it in b }
@@ -111,7 +119,7 @@ object ContextBuilder {
         return intersection.toDouble() / union.toDouble()
     }
 
-    private fun preserveHeaderAndTail(rawPrefix: String, maxChars: Int): String {
+    private fun preserveHeaderAndTail(rawPrefix: String, maxChars: Int, languageId: String): String {
         if (rawPrefix.length <= maxChars) return rawPrefix
         if (maxChars <= 0) return ""
 
@@ -119,21 +127,43 @@ object ContextBuilder {
         val headerLines = mutableListOf<String>()
         var headerChars = 0
         val headerBudget = (maxChars * 0.25).toInt()
+        var inLeadingBlockComment = false
+        var seenHeaderDirective = false
+
         for (line in lines) {
-            val trimmed = line.trimStart()
+            val trimmed = line.trim()
+            if (!seenHeaderDirective) {
+                if (trimmed.isEmpty() || trimmed.startsWith("//") || trimmed.startsWith("# ")) {
+                    continue
+                }
+                if (trimmed.startsWith("/*")) {
+                    inLeadingBlockComment = !trimmed.contains("*/")
+                    continue
+                }
+                if (inLeadingBlockComment) {
+                    if (trimmed.contains("*/")) inLeadingBlockComment = false
+                    continue
+                }
+            }
+
             val isHeader = trimmed.startsWith("package ") ||
                 trimmed.startsWith("import ") ||
                 trimmed.startsWith("from ") ||
                 trimmed.startsWith("#include") ||
                 trimmed.startsWith("using ")
-            if (!isHeader && headerLines.isNotEmpty()) break
-            if (!isHeader && trimmed.isNotEmpty()) break
+
+            if (!isHeader) {
+                if (seenHeaderDirective && trimmed.isEmpty()) continue
+                break
+            }
+            seenHeaderDirective = true
             if (headerChars + line.length + 1 > headerBudget) break
             headerLines.add(line)
             headerChars += line.length + 1
         }
 
-        val header = if (headerLines.isEmpty()) "" else headerLines.joinToString("\n") + "\n// ...\n"
+        val marker = commentEllipsis(languageId)
+        val header = if (headerLines.isEmpty()) "" else headerLines.joinToString("\n") + "\n$marker\n"
         val tailBudget = (maxChars - header.length).coerceAtLeast(min(200, maxChars))
         val tail = rawPrefix.takeLast(tailBudget)
         val firstNewline = tail.indexOf('\n')
@@ -154,16 +184,28 @@ object ContextBuilder {
         val lines = content.lines()
         if (queryIdentifiers.isEmpty()) return content.take(maxChars)
 
-        val matchedIndices = lines.indices.filter { idx ->
-            val line = lines[idx]
-            queryIdentifiers.any { id -> line.contains(id) }
+        // Score lines by whole-identifier matches and pick the densest 8-line neighborhood.
+        val lineScores = lines.map { line ->
+            val lineIds = extractIdentifiers(line)
+            lineIds.count { it in queryIdentifiers }
         }
-        if (matchedIndices.isEmpty()) return content.take(maxChars)
+        if (lineScores.all { it == 0 }) return content.take(maxChars)
 
-        val center = matchedIndices.first()
-        val start = (center - 4).coerceAtLeast(0)
+        var bestStart = 0
+        var bestScore = -1
+        val windowSize = 8
+        for (start in lines.indices) {
+            val end = min(lines.size, start + windowSize)
+            var score = 0
+            for (i in start until end) score += lineScores[i]
+            if (score > bestScore) {
+                bestScore = score
+                bestStart = start
+            }
+        }
+
         val sb = StringBuilder()
-        for (i in start until lines.size) {
+        for (i in bestStart until lines.size) {
             val next = lines[i] + "\n"
             if (sb.length + next.length > maxChars) break
             sb.append(next)

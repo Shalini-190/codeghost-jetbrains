@@ -9,7 +9,9 @@ import com.intellij.openapi.wm.ToolWindowFactory
 import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBPanel
 import com.intellij.ui.content.ContentFactory
+import dev.shalini.codeghost.cache.CompletionCache
 import dev.shalini.codeghost.client.CompletionClient
+import dev.shalini.codeghost.completion.SuggestionSanitizer
 import dev.shalini.codeghost.context.ContextBuilder
 import dev.shalini.codeghost.settings.CodeGhostConfigurable
 import dev.shalini.codeghost.settings.CodeGhostSettings
@@ -30,13 +32,16 @@ class CodeGhostToolWindowFactory : ToolWindowFactory {
 
     override fun shouldBeAvailable(project: Project): Boolean = true
 
-    private class CodeGhostToolWindowPanel(private val project: Project) : JBPanel<CodeGhostToolWindowPanel>(BorderLayout(8, 8)) {
+    private class CodeGhostToolWindowPanel(private val project: Project) :
+        JBPanel<CodeGhostToolWindowPanel>(BorderLayout(8, 8)) {
+
         private val telemetry = project.service<CodeGhostTelemetryService>()
         private val statusLabel = JBLabel()
         private val statsLabel = JBLabel()
         private val contextLabel = JBLabel()
         private val previewLabel = JBLabel()
         private val errorLabel = JBLabel()
+        private val testButton = JButton("Test Endpoint")
 
         init {
             border = BorderFactory.createEmptyBorder(10, 10, 10, 10)
@@ -48,9 +53,14 @@ class CodeGhostToolWindowFactory : ToolWindowFactory {
                 add(errorLabel)
             }
 
-            val buttonRow = JBPanel<JBPanel<*>>(GridLayout(1, 3, 6, 0)).apply {
-                add(JButton("Test Endpoint").apply {
-                    addActionListener { runEndpointProbe() }
+            testButton.addActionListener { runEndpointProbe() }
+            val buttonRow = JBPanel<JBPanel<*>>(GridLayout(1, 4, 6, 0)).apply {
+                add(testButton)
+                add(JButton("Clear Cache").apply {
+                    addActionListener {
+                        CompletionCache.getInstance().clear()
+                        refresh()
+                    }
                 })
                 add(JButton("Settings").apply {
                     addActionListener {
@@ -73,21 +83,30 @@ class CodeGhostToolWindowFactory : ToolWindowFactory {
         }
 
         private fun refresh() {
-            val state = CodeGhostSettings.getInstance().state
+            val state = CodeGhostSettings.getInstance().effectiveState()
             val snap = telemetry.snapshot()
-            statusLabel.text = "<html><b>Engine:</b> ${state.providerMode} (${state.modelName}) · Enabled: ${state.enabled}</html>"
+            val cacheSize = CompletionCache.getInstance().size()
+
+            statusLabel.text = "<html><b>Engine:</b> ${escapeHtml(state.providerMode)} " +
+                "(${escapeHtml(state.modelName)}) · Enabled: ${state.enabled}</html>"
             statsLabel.text =
                 "<html><b>Requests:</b> ${snap.totalRequests} · <b>Cache Hits:</b> ${snap.cacheHits} " +
-                    "(Speculative: ${snap.speculativeHits}) · <b>Avg Latency:</b> ${snap.avgLatencyMs} ms</html>"
+                    "(Speculative: ${snap.speculativeHits}) · <b>Cached Entries:</b> $cacheSize · " +
+                    "<b>Avg Latency:</b> ${snap.avgLatencyMs} ms</html>"
             val ctx = if (snap.lastContextFiles.isEmpty()) "none" else snap.lastContextFiles.joinToString(", ")
-            contextLabel.text = "<html><b>Last Source:</b> ${snap.lastSource} · <b>Cross-File Context:</b> $ctx</html>"
-            previewLabel.text = "<html><b>Last Ghost Text:</b> <code>${snap.lastSuggestionPreview}</code></html>"
-            errorLabel.text = snap.lastError?.let { "<html><b>Status Note:</b> $it</html>" } ?: "<html><b>Status:</b> Healthy</html>"
+            contextLabel.text = "<html><b>Last Source:</b> ${escapeHtml(snap.lastSource)} · " +
+                "<b>Cross-File Context:</b> ${escapeHtml(ctx)}</html>"
+            previewLabel.text = "<html><b>Last Ghost Text:</b> <code>${escapeHtml(snap.lastSuggestionPreview)}</code></html>"
+            errorLabel.text = snap.lastError?.let {
+                "<html><b>Status Note:</b> ${escapeHtml(it)}</html>"
+            } ?: "<html><b>Status:</b> Healthy</html>"
         }
 
         private fun runEndpointProbe() {
-            val settings = CodeGhostSettings.getInstance().state
-            val apiKey = CodeGhostSettings.getInstance().getApiKey()
+            val settingsFacade = CodeGhostSettings.getInstance()
+            val settings = settingsFacade.effectiveState()
+            val apiKey = settingsFacade.getApiKey()
+            testButton.isEnabled = false
             ApplicationManager.getApplication().executeOnPooledThread {
                 val sampleCtx = ContextBuilder.build(
                     filePath = "Probe.kt",
@@ -95,14 +114,34 @@ class CodeGhostToolWindowFactory : ToolWindowFactory {
                     documentText = "fun add(a: Int, b: Int): Int {\n    return ",
                     caretOffset = 38
                 )
-                runCatching {
-                    runBlocking {
-                        CompletionClient().complete(sampleCtx, settings, apiKey)
+                try {
+                    val resp = runBlocking {
+                        CompletionClient.getInstance().complete(sampleCtx, settings, apiKey)
                     }
-                }.onSuccess { resp ->
-                    telemetry.recordApiCompletion(resp.source, emptyList(), resp.text, resp.latencyMs)
-                }.onFailure { err ->
-                    telemetry.recordError(err.message ?: "Probe failed")
+                    val cleaned = SuggestionSanitizer.sanitize(resp.text, sampleCtx.prefix, sampleCtx.suffix)
+                    telemetry.recordApiCompletion(resp.source, emptyList(), cleaned.ifEmpty { resp.text }, resp.latencyMs)
+                } catch (t: Throwable) {
+                    telemetry.recordError(t.message ?: "Probe failed")
+                } finally {
+                    ApplicationManager.getApplication().invokeLater {
+                        testButton.isEnabled = true
+                        refresh()
+                    }
+                }
+            }
+        }
+    }
+
+    companion object {
+        internal fun escapeHtml(input: String): String = buildString(input.length) {
+            for (ch in input) {
+                when (ch) {
+                    '&' -> append("&amp;")
+                    '<' -> append("&lt;")
+                    '>' -> append("&gt;")
+                    '"' -> append("&quot;")
+                    '\'' -> append("&#39;")
+                    else -> append(ch)
                 }
             }
         }

@@ -1,21 +1,26 @@
 package dev.shalini.codeghost
 
+import com.sun.net.httpserver.HttpServer
 import dev.shalini.codeghost.cache.CompletionCache
 import dev.shalini.codeghost.client.CompletionClient
 import dev.shalini.codeghost.completion.SuggestionSanitizer
 import dev.shalini.codeghost.context.ContextBuilder
 import dev.shalini.codeghost.context.CrossFileCandidate
+import dev.shalini.codeghost.settings.CodeGhostSettings
+import dev.shalini.codeghost.ui.CodeGhostToolWindowFactory
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.InetSocketAddress
 
 class ContextAndCacheTest {
 
     @Test
-    fun `context builder ranks open file with higher identifier overlap first`() {
+    fun `context builder ranks open file with higher whole-identifier overlap first`() {
         val mainDoc = """
             import com.example.billing.InvoiceCalculator
 
@@ -25,15 +30,17 @@ class ContextAndCacheTest {
 
         val irrelevant = CrossFileCandidate(
             path = "ThemeConfig.kt",
-            content = "object ThemeConfig { val darkColor = 0x111111 }",
+            content = "object ThemeConfig { val summary = 0x111111 }",
             recencyRank = 0
         )
         val relevant = CrossFileCandidate(
             path = "InvoiceCalculator.kt",
             content = """
                 package com.example.billing
+                // unrelated preamble
+                ${"// filler line\n".repeat(30)}
                 object InvoiceCalculator {
-                    fun sumLineItems(items: List<LineItem>): Double = items.sumOf { it.price }
+                    fun computeInvoiceTotal(items: List<LineItem>): Double = items.sumOf { it.price }
                 }
             """.trimIndent(),
             recencyRank = 3
@@ -45,50 +52,53 @@ class ContextAndCacheTest {
             documentText = mainDoc,
             caretOffset = mainDoc.length,
             openFiles = listOf(irrelevant, relevant),
-            maxCrossFileSnippets = 1
+            maxCrossFileSnippets = 1,
+            maxSnippetChars = 260
         )
 
         assertEquals(1, ctx.crossFileSnippets.size)
         assertEquals("InvoiceCalculator.kt", ctx.crossFileSnippets.first().path)
+        assertTrue(ctx.crossFileSnippets.first().snippet.contains("computeInvoiceTotal"))
         val fimPrompt = ContextBuilder.formatFimPrompt(ctx)
         assertTrue(fimPrompt.contains("<|file_sep|>InvoiceCalculator.kt"))
         assertTrue(fimPrompt.endsWith("<|fim_middle|>"))
     }
 
     @Test
-    fun `context builder preserves imports when truncating long prefix`() {
-        val imports = "import java.time.Instant\nimport kotlin.math.max\n\n"
-        val filler = "val line = 1\n".repeat(400)
-        val doc = imports + filler + "fun nowSeconds(): Long = Instant."
+    fun `context builder preserves imports past leading license comment with language-appropriate ellipsis`() {
+        val header = "/* Copyright 2026 */\n"
+        val imports = "from datetime import datetime\nimport math\n\n"
+        val filler = "x = 1\n".repeat(300)
+        val doc = header + imports + filler + "def now_ts():\n    return datetime."
 
         val ctx = ContextBuilder.build(
-            filePath = "Clock.kt",
-            languageId = "kotlin",
+            filePath = "clock.py",
+            languageId = "python",
             documentText = doc,
             caretOffset = doc.length,
             maxPrefixChars = 500
         )
 
-        assertTrue(ctx.prefix.contains("import java.time.Instant"))
-        assertTrue(ctx.prefix.endsWith("Instant."))
+        assertTrue(ctx.prefix.contains("from datetime import datetime"))
+        assertTrue(ctx.prefix.contains("# ..."))
+        assertFalse(ctx.prefix.contains("// ..."))
+        assertTrue(ctx.prefix.endsWith("datetime."))
         assertTrue(ctx.prefix.length <= 500)
     }
 
     @Test
-    fun `sanitizer strips markdown fences echoed prefix and suffix overlap`() {
-        val raw = """
-            ```kotlin
-            return a + b)
-            ```
-        """.trimIndent()
-
-        val cleaned = SuggestionSanitizer.sanitize(
-            rawSuggestion = raw,
-            prefix = "fun sum(a: Int, b: Int) = ",
-            suffix = ")\n}"
+    fun `sanitizer strips fences, echoed partial tokens, and guards balanced delimiters`() {
+        val fenced = "   ```kotlin\nCalculator.sumOf { it.price })\n```"
+        assertEquals(
+            "ulator.sumOf { it.price }",
+            SuggestionSanitizer.sanitize(fenced, "val res = Calc", ")\n}")
         )
 
-        assertEquals("return a + b", cleaned)
+        // Closing paren opened by `calculate(` inside suggestion itself must NOT be stripped.
+        assertEquals(
+            "calculate(a + b)",
+            SuggestionSanitizer.sanitize("calculate(a + b)", "print(", ")")
+        )
     }
 
     @Test
@@ -104,44 +114,118 @@ class ContextAndCacheTest {
     }
 
     @Test
-    fun `cache supports exact hit and speculative prefix continuation`() {
+    fun `cache supports exact hit, speculative continuation, and model key isolation`() {
         val cache = CompletionCache(maxEntries = 4)
         cache.put(
             filePath = "App.kt",
             languageId = "kotlin",
             prefix = "val total = items.",
             suffix = "\n}",
-            completion = "sumOf { it.price }"
+            completion = "sumOf { it.price }",
+            providerMode = CodeGhostSettings.PROVIDER_OPENAI_COMPATIBLE,
+            modelName = "model-a"
         )
 
-        val exact = cache.get("App.kt", "kotlin", "val total = items.", "\n}")
+        val exact = cache.get(
+            "App.kt", "kotlin", "val total = items.", "\n}",
+            CodeGhostSettings.PROVIDER_OPENAI_COMPATIBLE, "model-a"
+        )
         assertNotNull(exact)
         assertFalse(exact!!.speculativeMatch)
         assertEquals("sumOf { it.price }", exact.completion)
 
-        val continued = cache.get("App.kt", "kotlin", "val total = items.sumOf { ", "\n}")
+        val continued = cache.get(
+            "App.kt", "kotlin", "val total = items.sumOf { ", "\n}",
+            CodeGhostSettings.PROVIDER_OPENAI_COMPATIBLE, "model-a"
+        )
         assertNotNull(continued)
         assertTrue(continued!!.speculativeMatch)
         assertEquals("it.price }", continued.completion)
 
-        val miss = cache.get("App.kt", "kotlin", "val total = items.filter {", "\n}")
-        assertNull(miss)
+        val wrongModel = cache.get(
+            "App.kt", "kotlin", "val total = items.", "\n}",
+            CodeGhostSettings.PROVIDER_OPENAI_COMPATIBLE, "model-b"
+        )
+        assertNull(wrongModel)
     }
 
     @Test
-    fun `client parses openai chat completion JSON payload`() {
-        val json = """
-            {
-              "id": "chatcmpl-123",
-              "choices": [
-                {
-                  "index": 0,
-                  "message": { "role": "assistant", "content": "a + b" }
-                }
-              ]
+    fun `completion client executes live loopback HTTP across openai, raw fim, and python proxy modes`() {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/v1/chat/completions") { ex ->
+            val body = """{"choices":[{"message":{"content":"a + b"}}]}""".toByteArray()
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext("/v1/fim/completions") { ex ->
+            val body = """{"choices":[{"text":"x * 2"}]}""".toByteArray()
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.createContext("/v1/complete") { ex ->
+            val body = """{"completion":"result","backend_used":"offline_heuristic"}""".toByteArray()
+            ex.responseHeaders.add("Content-Type", "application/json")
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.start()
+
+        val port = server.address.port
+        val client = CompletionClient()
+        try {
+            val ctx = ContextBuilder.build("App.kt", "kotlin", "fun f() = ", 10)
+
+            val chatResp = runBlocking {
+                client.complete(
+                    ctx,
+                    CodeGhostSettings.State(
+                        providerMode = CodeGhostSettings.PROVIDER_OPENAI_COMPATIBLE,
+                        apiBaseUrl = "http://127.0.0.1:$port/v1",
+                        modelName = "test-chat"
+                    ),
+                    "test-key"
+                )
             }
-        """.trimIndent()
-        val parsed = CompletionClient().parseOpenAiContent(json)
-        assertEquals("a + b", parsed)
+            assertEquals("a + b", chatResp.text)
+            assertEquals("openai:test-chat", chatResp.source)
+
+            val fimResp = runBlocking {
+                client.complete(
+                    ctx,
+                    CodeGhostSettings.State(
+                        providerMode = CodeGhostSettings.PROVIDER_RAW_FIM,
+                        apiBaseUrl = "http://127.0.0.1:$port/v1",
+                        modelName = "test-fim"
+                    ),
+                    "test-key"
+                )
+            }
+            assertEquals("x * 2", fimResp.text)
+            assertEquals("fim:test-fim", fimResp.source)
+
+            val proxyResp = runBlocking {
+                client.complete(
+                    ctx,
+                    CodeGhostSettings.State(
+                        providerMode = CodeGhostSettings.PROVIDER_PYTHON_PROXY,
+                        pythonProxyUrl = "http://127.0.0.1:$port"
+                    ),
+                    ""
+                )
+            }
+            assertEquals("result", proxyResp.text)
+            assertEquals("offline_heuristic", proxyResp.source)
+        } finally {
+            client.dispose()
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `html escaping neutralizes angle brackets in telemetry labels`() {
+        val escaped = CodeGhostToolWindowFactory.escapeHtml("List<String> & \"x\"")
+        assertEquals("List&lt;String&gt; &amp; &quot;x&quot;", escaped)
     }
 }

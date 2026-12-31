@@ -4,6 +4,9 @@ import com.google.gson.Gson
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
 import com.google.gson.JsonParser
+import com.intellij.openapi.Disposable
+import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.components.Service
 import dev.shalini.codeghost.context.CompletionContext
 import dev.shalini.codeghost.context.ContextBuilder
 import dev.shalini.codeghost.settings.CodeGhostSettings
@@ -13,6 +16,7 @@ import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
+import java.util.concurrent.Executors
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -22,11 +26,25 @@ data class CompletionResponse(
     val latencyMs: Long
 )
 
+@Service(Service.Level.APP)
 class CompletionClient(
-    private val httpClient: HttpClient = HttpClient.newBuilder()
+    customHttpClient: HttpClient? = null
+) : Disposable {
+
+    @Suppress("unused")
+    constructor() : this(null)
+
+    private val executor = if (customHttpClient == null) {
+        Executors.newCachedThreadPool { runnable ->
+            Thread(runnable, "codeghost-http").apply { isDaemon = true }
+        }
+    } else null
+
+    private val httpClient: HttpClient = customHttpClient ?: HttpClient.newBuilder()
         .connectTimeout(Duration.ofSeconds(4))
+        .executor(executor)
         .build()
-) {
+
     private val gson = Gson()
 
     suspend fun complete(
@@ -37,6 +55,7 @@ class CompletionClient(
         val started = System.nanoTime()
         return when (settings.providerMode) {
             CodeGhostSettings.PROVIDER_OLLAMA_FIM -> callOllamaFim(context, settings, started)
+            CodeGhostSettings.PROVIDER_RAW_FIM -> callRawFim(context, settings, apiKey, started)
             CodeGhostSettings.PROVIDER_PYTHON_PROXY -> callPythonProxy(context, settings, apiKey, started)
             else -> callOpenAiCompatible(context, settings, apiKey, started)
         }
@@ -71,14 +90,14 @@ class CompletionClient(
         val payload = JsonObject().apply {
             addProperty("model", settings.modelName)
             add("messages", JsonArray().apply { add(systemMsg); add(userMsg) })
-            addProperty("temperature", 0.1)
+            addProperty("temperature", settings.temperature)
             addProperty("max_tokens", settings.maxTokens)
             add("stop", JsonArray().apply { add("<|file_sep|>"); add("<|fim_suffix|>"); add("\n\n\n") })
         }
 
         val reqBuilder = HttpRequest.newBuilder()
             .uri(URI.create(endpoint))
-            .timeout(Duration.ofSeconds(12))
+            .timeout(Duration.ofSeconds(settings.requestTimeoutSeconds.toLong()))
             .header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(payload)))
         if (apiKey.isNotBlank()) {
@@ -91,12 +110,58 @@ class CompletionClient(
         return CompletionResponse(content, "openai:${settings.modelName}", elapsedMs)
     }
 
+    private suspend fun callRawFim(
+        context: CompletionContext,
+        settings: CodeGhostSettings.State,
+        apiKey: String,
+        startedNs: Long
+    ): CompletionResponse {
+        val base = settings.apiBaseUrl.trimEnd('/')
+        if (base.isBlank()) {
+            throw IllegalStateException("API base URL is empty in CodeGhost settings.")
+        }
+        val endpoint = if (base.endsWith("/completions")) base else "$base/fim/completions"
+
+        val prefixWithContext = buildString {
+            for (item in context.crossFileSnippets) {
+                append("<|file_sep|>").append(item.path).append('\n')
+                append(item.snippet.trimEnd()).append("\n\n")
+            }
+            append(context.prefix)
+        }
+        val payload = JsonObject().apply {
+            addProperty("model", settings.modelName)
+            addProperty("prompt", prefixWithContext)
+            addProperty("suffix", context.suffix)
+            addProperty("temperature", settings.temperature)
+            addProperty("max_tokens", settings.maxTokens)
+            add("stop", JsonArray().apply { add("<|file_sep|>"); add("<|fim_suffix|>"); add("\n\n\n") })
+        }
+
+        val reqBuilder = HttpRequest.newBuilder()
+            .uri(URI.create(endpoint))
+            .timeout(Duration.ofSeconds(settings.requestTimeoutSeconds.toLong()))
+            .header("Content-Type", "application/json")
+            .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(payload)))
+        if (apiKey.isNotBlank()) {
+            reqBuilder.header("Authorization", "Bearer $apiKey")
+        }
+
+        val body = sendAsync(reqBuilder.build())
+        val content = parseOpenAiContent(body)
+        val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000L
+        return CompletionResponse(content, "fim:${settings.modelName}", elapsedMs)
+    }
+
     private suspend fun callOllamaFim(
         context: CompletionContext,
         settings: CodeGhostSettings.State,
         startedNs: Long
     ): CompletionResponse {
         val base = settings.apiBaseUrl.trimEnd('/')
+        if (base.isBlank()) {
+            throw IllegalStateException("Ollama base URL is empty in CodeGhost settings.")
+        }
         val endpoint = if (base.endsWith("/api/generate")) base else "$base/api/generate"
 
         val payload = JsonObject().apply {
@@ -105,14 +170,14 @@ class CompletionClient(
             addProperty("raw", true)
             addProperty("stream", false)
             add("options", JsonObject().apply {
-                addProperty("temperature", 0.1)
+                addProperty("temperature", settings.temperature)
                 addProperty("num_predict", settings.maxTokens)
             })
         }
 
         val req = HttpRequest.newBuilder()
             .uri(URI.create(endpoint))
-            .timeout(Duration.ofSeconds(12))
+            .timeout(Duration.ofSeconds(settings.requestTimeoutSeconds.toLong()))
             .header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(payload)))
             .build()
@@ -131,6 +196,9 @@ class CompletionClient(
         startedNs: Long
     ): CompletionResponse {
         val base = settings.pythonProxyUrl.trimEnd('/')
+        if (base.isBlank()) {
+            throw IllegalStateException("Python proxy URL is empty in CodeGhost settings.")
+        }
         val endpoint = if (base.endsWith("/v1/complete")) base else "$base/v1/complete"
 
         val snippetsArray = JsonArray()
@@ -155,7 +223,7 @@ class CompletionClient(
 
         val reqBuilder = HttpRequest.newBuilder()
             .uri(URI.create(endpoint))
-            .timeout(Duration.ofSeconds(12))
+            .timeout(Duration.ofSeconds(settings.requestTimeoutSeconds.toLong()))
             .header("Content-Type", "application/json")
             .POST(HttpRequest.BodyPublishers.ofString(gson.toJson(payload)))
         if (apiKey.isNotBlank()) {
@@ -199,5 +267,14 @@ class CompletionClient(
         return message?.get("content")?.asString
             ?: first.get("text")?.asString
             ?: ""
+    }
+
+    override fun dispose() {
+        executor?.shutdownNow()
+    }
+
+    companion object {
+        fun getInstance(): CompletionClient =
+            ApplicationManager.getApplication().getService(CompletionClient::class.java)
     }
 }

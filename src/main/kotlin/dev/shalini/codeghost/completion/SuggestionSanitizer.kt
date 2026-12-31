@@ -2,7 +2,7 @@ package dev.shalini.codeghost.completion
 
 object SuggestionSanitizer {
 
-    private val openingFenceRegex = Regex("^```[a-zA-Z0-9_-]*\\r?\\n")
+    private val openingFenceRegex = Regex("^\\s*```[a-zA-Z0-9_-]*\\r?\\n")
     private val closingFenceRegex = Regex("\\r?\\n```\\s*$")
 
     fun sanitize(
@@ -21,10 +21,9 @@ object SuggestionSanitizer {
         cleaned = stripMarkdownFences(cleaned)
         if (cleaned.isBlank()) return ""
 
-        // Drop accidental echo of the trailing prefix line(s).
         cleaned = stripEchoedPrefix(cleaned, prefix)
+        if (cleaned.isBlank()) return ""
 
-        // Single-line mode keeps only the first non-empty line unless line starts with newline.
         if (singleLineOnly) {
             val firstBreak = cleaned.indexOf('\n')
             if (firstBreak >= 0) {
@@ -42,15 +41,13 @@ object SuggestionSanitizer {
             }
         }
 
-        // Remove overlapping suffix so we do not duplicate closing brackets or trailing tokens.
         cleaned = stripSuffixOverlap(cleaned, suffix)
-
         return if (cleaned.isBlank()) "" else cleaned.trimEnd()
     }
 
     private fun stripMarkdownFences(text: String): String {
         var result = text
-        if (result.startsWith("```")) {
+        if (openingFenceRegex.containsMatchIn(result)) {
             result = result.replaceFirst(openingFenceRegex, "")
         }
         result = result.replace(closingFenceRegex, "")
@@ -70,6 +67,11 @@ object SuggestionSanitizer {
         if (tailChars.length >= 6 && suggestion.startsWith(tailChars)) {
             return suggestion.removePrefix(tailChars)
         }
+        // Trim partial identifier / expression overlap when caret is mid-token (e.g. `Calc` -> `Calculator.sum()`).
+        val partialToken = lastLine.takeLastWhile { it.isLetterOrDigit() || it == '_' || it == '.' }
+        if (partialToken.length >= 2 && suggestion.startsWith(partialToken)) {
+            return suggestion.removePrefix(partialToken)
+        }
         return suggestion
     }
 
@@ -79,9 +81,17 @@ object SuggestionSanitizer {
 
         val maxCheck = minOf(suggestion.length, trimmedSuffixLine.length)
         for (overlap in maxCheck downTo 1) {
-            if (suggestion.endsWith(trimmedSuffixLine.substring(0, overlap))) {
-                return suggestion.substring(0, suggestion.length - overlap)
+            val candidateOverlap = trimmedSuffixLine.substring(0, overlap)
+            if (!suggestion.endsWith(candidateOverlap)) continue
+
+            val stripped = suggestion.substring(0, suggestion.length - overlap)
+            // Do not delete closing delimiters that were opened inside `suggestion` itself.
+            if (overlap == 1 && candidateOverlap[0] in setOf(')', ']', '}', '"', '\'')) {
+                if (!bracketsBalancedAfterStrip(stripped, candidateOverlap[0])) {
+                    continue
+                }
             }
+            return stripped
         }
 
         val fullSuffixHead = suffix.trimStart().take(120)
@@ -95,4 +105,21 @@ object SuggestionSanitizer {
         }
         return suggestion
     }
+
+    private fun bracketsBalancedAfterStrip(text: String, strippedClosingChar: Char): Boolean {
+        val pair = when (strippedClosingChar) {
+            ')' -> '(' to ')'
+            ']' -> '[' to ']'
+            '}' -> '{' to '}'
+            else -> return countChar(text, strippedClosingChar) % 2 == 0
+        }
+        var balance = 0
+        for (ch in text) {
+            if (ch == pair.first) balance++
+            else if (ch == pair.second) balance--
+        }
+        return balance <= 0
+    }
+
+    private fun countChar(text: String, target: Char): Int = text.count { it == target }
 }

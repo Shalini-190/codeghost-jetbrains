@@ -21,49 +21,56 @@ import dev.shalini.codeghost.context.CrossFileCandidate
 import dev.shalini.codeghost.settings.CodeGhostSettings
 import dev.shalini.codeghost.telemetry.CodeGhostTelemetryService
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.flow.flowOf
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 
 class CodeGhostInlineCompletionProvider : DebouncedInlineCompletionProvider() {
 
-    private val client = CompletionClient()
-    private val cache = CompletionCache(maxEntries = 256)
-
     override val id: InlineCompletionProviderID
         get() = InlineCompletionProviderID("dev.shalini.codeghost")
 
     override suspend fun getDebounceDelay(request: InlineCompletionRequest): Duration =
-        CodeGhostSettings.getInstance().state.debounceMs.coerceIn(40, 1500).milliseconds
+        CodeGhostSettings.getInstance().effectiveState().debounceMs.milliseconds
 
     override fun isEnabled(event: InlineCompletionEvent): Boolean {
-        val settings = CodeGhostSettings.getInstance().state
+        val settings = CodeGhostSettings.getInstance().effectiveState()
         if (!settings.enabled) return false
         val document = event.toRequest()?.document ?: return false
-        return document.isWritable && document.textLength <= 400_000
+        return document.isWritable && document.textLength <= CodeGhostSettings.Bounds.MAX_DOCUMENT_CHARS
     }
 
     override suspend fun getSuggestionDebounced(request: InlineCompletionRequest): InlineCompletionSuggestion {
-        val settings = CodeGhostSettings.getInstance().state
+        val settingsFacade = CodeGhostSettings.getInstance()
+        val settings = settingsFacade.effectiveState()
         if (!settings.enabled) return InlineCompletionSuggestion.Empty
 
         val project = request.editor.project ?: return InlineCompletionSuggestion.Empty
         val telemetry = project.service<CodeGhostTelemetryService>()
+        val cache = CompletionCache.getInstance()
+        val client = CompletionClient.getInstance()
 
         val context = readAction {
             extractContext(request, project, settings)
         }
-
         val contextPaths = context.crossFileSnippets.map { it.path }
 
-        // Serve exact or speculative prefix-continuation cache hits immediately (<1ms).
-        cache.get(context.filePath, context.languageId, context.prefix, context.suffix)?.let { hit ->
+        cache.get(
+            filePath = context.filePath,
+            languageId = context.languageId,
+            prefix = context.prefix,
+            suffix = context.suffix,
+            providerMode = settings.providerMode,
+            modelName = settings.modelName,
+            singleLineMode = settings.singleLineMode
+        )?.let { hit ->
             telemetry.recordCacheHit(hit.speculativeMatch, contextPaths, hit.completion, latencyMs = 1L)
             return singleGraySuggestion(hit.completion)
         }
 
-        val apiKey = CodeGhostSettings.getInstance().getApiKey()
-        if (settings.providerMode == CodeGhostSettings.PROVIDER_OPENAI_COMPATIBLE && apiKey.isBlank()) {
+        val apiKey = settingsFacade.getApiKey()
+        val requiresKey = settings.providerMode == CodeGhostSettings.PROVIDER_OPENAI_COMPATIBLE ||
+            settings.providerMode == CodeGhostSettings.PROVIDER_RAW_FIM
+        if (requiresKey && apiKey.isBlank()) {
             telemetry.recordError("No API key set (configure in Tools -> CodeGhost Autocomplete or CODEGHOST_API_KEY env).")
             return InlineCompletionSuggestion.Empty
         }
@@ -79,7 +86,16 @@ class CodeGhostInlineCompletionProvider : DebouncedInlineCompletionProvider() {
             if (cleaned.isEmpty()) {
                 InlineCompletionSuggestion.Empty
             } else {
-                cache.put(context.filePath, context.languageId, context.prefix, context.suffix, cleaned)
+                cache.put(
+                    filePath = context.filePath,
+                    languageId = context.languageId,
+                    prefix = context.prefix,
+                    suffix = context.suffix,
+                    completion = cleaned,
+                    providerMode = settings.providerMode,
+                    modelName = settings.modelName,
+                    singleLineMode = settings.singleLineMode
+                )
                 telemetry.recordApiCompletion(response.source, contextPaths, cleaned, response.latencyMs)
                 singleGraySuggestion(cleaned)
             }
@@ -90,10 +106,6 @@ class CodeGhostInlineCompletionProvider : DebouncedInlineCompletionProvider() {
             telemetry.recordError(t.message ?: t.javaClass.simpleName)
             InlineCompletionSuggestion.Empty
         }
-    }
-
-    internal fun clearCache() {
-        cache.clear()
     }
 
     private fun singleGraySuggestion(text: String): InlineCompletionSuggestion =
