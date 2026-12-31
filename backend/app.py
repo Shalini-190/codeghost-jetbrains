@@ -165,9 +165,12 @@ def sanitize_completion(
             if not cleaned.endswith(candidate):
                 continue
             stripped = cleaned[: len(cleaned) - overlap]
-            if overlap == 1 and candidate in {")", "]", "}", '"', "'"}:
-                if not _brackets_balanced_after_strip(stripped, candidate):
-                    continue
+            if (
+                overlap == 1
+                and candidate in {")", "]", "}", '"', "'"}
+                and not _brackets_balanced_after_strip(stripped, candidate)
+            ):
+                continue
             cleaned = stripped
             break
 
